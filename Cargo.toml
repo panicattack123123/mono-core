@@ -1,0 +1,20 @@
+[package]
+name = "mono-core"
+version = "0.1.0"
+edition = "2021"
+description = "Shared UI theme, Win32 window/DWM lifecycle helpers, and silent GitHub updater for the mono Windows utility suite"
+license = "MIT"
+
+[dependencies]
+egui = "0.29"
+serde_json = "1"
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_Networking_WinInet",
+    "Win32_Security",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+] }
