@@ -22,8 +22,8 @@ use windows_sys::Win32::System::Registry::{
     HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_SZ,
 };
 use windows_sys::Win32::System::Threading::{
-    AttachThreadInput, CreateEventW, CreateMutexW, GetCurrentThreadId, OpenEventW, SetEvent,
-    WaitForSingleObject, EVENT_MODIFY_STATE,
+    AttachThreadInput, CreateEventW, CreateMutexW, GetCurrentThreadId, OpenEventW, OpenMutexW,
+    SetEvent, WaitForSingleObject, EVENT_MODIFY_STATE,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, GetCursorPos, GetForegroundWindow, GetWindowRect,
@@ -269,6 +269,24 @@ pub fn spawn_hidden_poll_guard(
             }
         }
     });
+}
+
+/// Returns `true` when `--no-tray` was passed on the command line or when `monohub`
+/// is running with child-tray suppression enabled (`Local\monohub_hide_child_trays`).
+pub fn should_hide_child_tray() -> bool {
+    if std::env::args().any(|a| a == "--no-tray") {
+        return true;
+    }
+    unsafe {
+        let name = to_wide("Local\\monohub_hide_child_trays");
+        let h = OpenMutexW(0x0010_0000, 0, name.as_ptr());
+        if !h.is_null() {
+            let _ = CloseHandle(h);
+            true
+        } else {
+            false
+        }
+    }
 }
 
 /// Checks whether `HKCU\...\Run\<value_name>` is registered.
