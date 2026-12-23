@@ -368,29 +368,54 @@ unsafe impl Sync for SingleInstanceGuard {}
 impl SingleInstanceGuard {
     /// Acquires the single-instance mutex. If another instance is already running,
     /// signals its show event and returns `None`.
+    ///
+    /// When launched with `--restarting` (by `mono_core::updater`), briefly waits
+    /// up to 5 seconds for the exiting previous instance to release the mutex
+    /// instead of bailing out early.
     pub fn acquire(mutex_name: &str, event_name: &str) -> Option<Self> {
+        let is_restarting = std::env::args().any(|a| a == "--restarting");
+        let max_attempts = if is_restarting { 50 } else { 1 };
+
         unsafe {
             let m_name = to_wide(mutex_name);
             let e_name = to_wide(event_name);
-            let mutex = CreateMutexW(null(), 1, m_name.as_ptr());
-            if mutex.is_null() {
-                return None;
-            }
-            if GetLastError() == ERROR_ALREADY_EXISTS {
-                let ev = OpenEventW(EVENT_MODIFY_STATE, 0, e_name.as_ptr());
-                if !ev.is_null() {
-                    let _ = SetEvent(ev);
-                    let _ = CloseHandle(ev);
+
+            let mut acquired_mutex = null_mut();
+            for attempt in 0..max_attempts {
+                let mutex = CreateMutexW(null(), 1, m_name.as_ptr());
+                if mutex.is_null() {
+                    return None;
                 }
-                let _ = CloseHandle(mutex);
+                if GetLastError() == ERROR_ALREADY_EXISTS {
+                    let _ = CloseHandle(mutex);
+                    if is_restarting && attempt + 1 < max_attempts {
+                        std::thread::sleep(Duration::from_millis(100));
+                        continue;
+                    }
+                    let ev = OpenEventW(EVENT_MODIFY_STATE, 0, e_name.as_ptr());
+                    if !ev.is_null() {
+                        let _ = SetEvent(ev);
+                        let _ = CloseHandle(ev);
+                    }
+                    return None;
+                }
+                acquired_mutex = mutex;
+                break;
+            }
+
+            if acquired_mutex.is_null() {
                 return None;
             }
+
             let show_event = CreateEventW(null(), 0, 0, e_name.as_ptr());
             if show_event.is_null() {
-                let _ = CloseHandle(mutex);
+                let _ = CloseHandle(acquired_mutex);
                 return None;
             }
-            Some(Self { mutex, show_event })
+            Some(Self {
+                mutex: acquired_mutex,
+                show_event,
+            })
         }
     }
 

@@ -1460,8 +1460,7 @@ fn apply_in_place_and_relaunch(
     );
 
     let mut cmd = std::process::Command::new(current_exe);
-    cmd.current_dir(dir);
-    // Preserve `--minimized` only if explicitly launched minimized; otherwise show updated window
+    cmd.arg("--restarting").current_dir(dir);
     if let Err(e) = cmd.creation_flags(CREATE_NO_WINDOW).spawn() {
         return Err(UpdateError::new(
             UpdateErrorKind::Other,
@@ -1483,7 +1482,7 @@ fn apply_with_uac_helper(
         "try {{ Wait-Process -Id {pid} -Timeout 15 -ErrorAction SilentlyContinue }} catch {{}}; \
          Start-Sleep -Milliseconds 350; \
          Move-Item -LiteralPath '{src}' -Destination '{dst}' -Force; \
-         Start-Process -FilePath '{dst}' -WorkingDirectory '{cwd}'",
+         Start-Process -FilePath '{dst}' -ArgumentList '--restarting' -WorkingDirectory '{cwd}'",
         pid = pid,
         src = esc(staged_path),
         dst = esc(current_exe),
