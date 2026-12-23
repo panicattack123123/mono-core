@@ -836,7 +836,8 @@ fn verify_download_url(url: &str, allow_local_mock: bool) -> Result<(), UpdateEr
 
 /// Parses either a GitHub Releases API JSON response or a custom manifest JSON.
 pub fn parse_update_payload(body: &str, cfg: &UpdaterConfig) -> Result<UpdateInfo, UpdateError> {
-    let val: serde_json::Value = serde_json::from_str(body)
+    let clean_body = body.trim_start_matches('\u{feff}');
+    let val: serde_json::Value = serde_json::from_str(clean_body)
         .map_err(|e| UpdateError::new(UpdateErrorKind::Other, format!("Invalid JSON: {}", e)))?;
 
     // Format 1: Custom manifest (`version` + `platforms["windows-x64"]`)
