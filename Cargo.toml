@@ -1,12 +1,13 @@
 [package]
 name = "mono-core"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
-description = "Shared UI theme, Win32 window/DWM lifecycle helpers, and in-app auto-updater for the mono Windows utility suite"
+description = "Shared Neutral Studio theme, subsetted typography, Win32/DWM popover helpers, and in-app auto-updater for the mono Windows utility suite"
 license = "MIT"
 
 [dependencies]
 egui = "0.29"
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 windows-sys = { version = "0.59", features = [
@@ -15,7 +16,10 @@ windows-sys = { version = "0.59", features = [
     "Win32_Graphics_Gdi",
     "Win32_Networking_WinInet",
     "Win32_Security",
+    "Win32_Security_Authorization",
     "Win32_Storage_FileSystem",
+    "Win32_System_JobObjects",
+    "Win32_System_Memory",
     "Win32_System_Registry",
     "Win32_System_Threading",
     "Win32_UI_Shell",

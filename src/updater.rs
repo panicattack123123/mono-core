@@ -24,14 +24,85 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
 use windows_sys::Win32::Networking::WinInet::{
-    HttpQueryInfoW, InternetCloseHandle, InternetOpenUrlW, InternetOpenW, InternetReadFile,
-    HTTP_QUERY_CONTENT_LENGTH, HTTP_QUERY_FLAG_NUMBER, HTTP_QUERY_STATUS_CODE,
-    INTERNET_FLAG_NO_CACHE_WRITE, INTERNET_FLAG_RELOAD, INTERNET_FLAG_SECURE,
-    INTERNET_OPEN_TYPE_PRECONFIG,
+    HttpQueryInfoW, InternetCloseHandle, InternetOpenUrlW, InternetOpenW, InternetQueryOptionW,
+    InternetReadFile, InternetSetOptionW, HTTP_QUERY_CONTENT_LENGTH, HTTP_QUERY_FLAG_NUMBER,
+    HTTP_QUERY_STATUS_CODE, INTERNET_FLAG_NO_CACHE_WRITE, INTERNET_FLAG_RELOAD,
+    INTERNET_FLAG_SECURE, INTERNET_OPEN_TYPE_PRECONFIG, INTERNET_OPTION_CONNECT_TIMEOUT,
+    INTERNET_OPTION_RECEIVE_TIMEOUT, INTERNET_OPTION_SEND_TIMEOUT, INTERNET_OPTION_URL,
 };
 use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
-use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
+use windows_sys::Win32::UI::WindowsAndMessaging::{SW_HIDE, SW_SHOWNORMAL};
+
+/// RAII wrapper around WinINet `HINTERNET` handles so early returns never leak handles.
+struct InternetHandle(*mut core::ffi::c_void);
+
+impl InternetHandle {
+    fn new(raw: *mut core::ffi::c_void) -> Option<Self> {
+        if raw.is_null() { None } else { Some(Self(raw)) }
+    }
+
+    fn as_ptr(&self) -> *mut core::ffi::c_void {
+        self.0
+    }
+}
+
+impl Drop for InternetHandle {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                InternetCloseHandle(self.0);
+            }
+        }
+    }
+}
+
+unsafe fn configure_wininet_timeouts(h_inet: *mut core::ffi::c_void, recv_ms: u32) {
+    let connect_ms: u32 = 10_000;
+    let send_ms: u32 = 15_000;
+    let _ = InternetSetOptionW(
+        h_inet,
+        INTERNET_OPTION_CONNECT_TIMEOUT,
+        &connect_ms as *const u32 as *const _,
+        std::mem::size_of::<u32>() as u32,
+    );
+    let _ = InternetSetOptionW(
+        h_inet,
+        INTERNET_OPTION_SEND_TIMEOUT,
+        &send_ms as *const u32 as *const _,
+        std::mem::size_of::<u32>() as u32,
+    );
+    let _ = InternetSetOptionW(
+        h_inet,
+        INTERNET_OPTION_RECEIVE_TIMEOUT,
+        &recv_ms as *const u32 as *const _,
+        std::mem::size_of::<u32>() as u32,
+    );
+}
+
+unsafe fn verify_final_https_url(h_url: *mut core::ffi::c_void) -> Result<(), UpdateError> {
+    let mut buf = vec![0u16; 2048];
+    let mut byte_len = (buf.len() * 2) as u32;
+    if InternetQueryOptionW(
+        h_url,
+        INTERNET_OPTION_URL,
+        buf.as_mut_ptr() as *mut _,
+        &mut byte_len,
+    ) != 0
+    {
+        let chars = (byte_len as usize / 2).min(buf.len());
+        let final_url = String::from_utf16_lossy(&buf[..chars])
+            .trim_end_matches('\0')
+            .to_string();
+        if !final_url.is_empty() && !final_url.starts_with("https://") {
+            return Err(UpdateError::new(
+                UpdateErrorKind::Other,
+                format!("Blocked non-HTTPS redirect target: {}", final_url),
+            ));
+        }
+    }
+    Ok(())
+}
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const MIN_PROD_EXE_BYTES: u64 = 512 * 1024; // 512 KB sanity floor for real Windows PE binaries
@@ -68,7 +139,7 @@ impl UpdaterConfig {
         let repo_s = repo.into();
         let app_id = repo_s
             .split('/')
-            .last()
+            .next_back()
             .filter(|s| !s.is_empty())
             .unwrap_or("mono")
             .to_string();
@@ -729,9 +800,21 @@ impl UpdaterHandle {
     }
 }
 
-/// Removes leftover `<exe>.old` and `<exe>.new` files next to the running executable.
-/// Call once early in `main()` so previous self-updates leave zero clutter behind.
+/// Removes leftover `<exe>.old`, `<exe>.new`, `<exe>.tmp`, and `<exe>.part` files next
+/// to the running executable and drains the persistent `pending_delete` queue.
+/// If `--wait-pid=<pid>` was passed by the self-updater, waits briefly for the previous
+/// process to exit before deleting its `.old` backup.
 pub fn cleanup_old_update_files() {
+    for arg in std::env::args().skip(1) {
+        if let Some(pid_str) = arg.strip_prefix("--wait-pid=") {
+            if let Ok(pid) = pid_str.trim().parse::<u32>() {
+                if pid != 0 && pid != std::process::id() {
+                    let _ = crate::win::wait_for_pid_exit(pid, 3000);
+                }
+            }
+        }
+    }
+
     let Ok(cur) = std::env::current_exe() else {
         return;
     };
@@ -742,18 +825,21 @@ pub fn cleanup_old_update_files() {
         return;
     };
 
-    for suffix in [".old", ".new"] {
+    for suffix in [".old", ".new", ".tmp", ".part"] {
         let candidate = dir.join(format!("{}{}", fname, suffix));
         if candidate.exists() {
-            // Brief retry in case the exiting previous process is still releasing its image handle
-            for _ in 0..4 {
-                if fs::remove_file(&candidate).is_ok() {
-                    break;
+            match crate::replace::safe_delete_exe_with_retries(&candidate, Some(&cur), fname) {
+                crate::replace::DeleteOutcome::Deleted
+                | crate::replace::DeleteOutcome::AlreadyGone
+                | crate::replace::DeleteOutcome::Skipped(_) => {}
+                crate::replace::DeleteOutcome::Locked { path, .. } => {
+                    let _ = crate::replace::enqueue_pending_delete(&path, fname);
                 }
-                std::thread::sleep(Duration::from_millis(120));
             }
         }
     }
+
+    let _ = crate::replace::drain_default_pending_delete(&[cur]);
 }
 
 pub fn open_url(url: &str) {
@@ -761,10 +847,18 @@ pub fn open_url(url: &str) {
     if !trimmed.starts_with("https://") {
         return;
     }
-    let _ = std::process::Command::new("cmd")
-        .args(["/C", "start", "", trimmed])
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn();
+    let verb = to_wide_local("open");
+    let target = to_wide_local(trimmed);
+    unsafe {
+        ShellExecuteW(
+            null_mut(),
+            verb.as_ptr(),
+            target.as_ptr(),
+            null(),
+            null(),
+            SW_SHOWNORMAL,
+        );
+    }
 }
 
 pub fn compute_file_sha256(path: &Path) -> Result<String, String> {
@@ -1154,29 +1248,27 @@ fn run_download_and_verify(
         )));
     }
 
-    // 2. Verify SHA-256 digest
+    // 2. Mandatory SHA-256 verification before allowing binary swap
     let actual_sha = compute_file_sha256(&staged_path).map_err(|e| {
         let _ = fs::remove_file(&staged_path);
         DownloadOutcome::Failed(UpdateError::new(UpdateErrorKind::Other, e))
     })?;
 
-    let verified_sha256 = if let Some(ref expected_sha) = info.sha256 {
-        if !actual_sha.eq_ignore_ascii_case(expected_sha) {
-            let _ = fs::remove_file(&staged_path);
-            return Err(DownloadOutcome::Failed(UpdateError::new(
-                UpdateErrorKind::ChecksumMismatch,
-                format!("SHA-256 mismatch: expected {}, got {}", expected_sha, actual_sha),
-            )));
-        }
-        true
-    } else {
-        // In production, log when a release asset lacks digest metadata
-        log_line(
-            &cfg.app_id,
-            &format!("Warning: no SHA-256 in release metadata; computed {}", actual_sha),
-        );
-        false
+    let Some(ref expected_sha) = info.sha256 else {
+        let _ = fs::remove_file(&staged_path);
+        return Err(DownloadOutcome::Failed(UpdateError::new(
+            UpdateErrorKind::ChecksumMismatch,
+            "Release metadata is missing required SHA-256 digest",
+        )));
     };
+    if !actual_sha.eq_ignore_ascii_case(expected_sha) {
+        let _ = fs::remove_file(&staged_path);
+        return Err(DownloadOutcome::Failed(UpdateError::new(
+            UpdateErrorKind::ChecksumMismatch,
+            format!("SHA-256 mismatch: expected {}, got {}", expected_sha, actual_sha),
+        )));
+    }
+    let verified_sha256 = true;
 
     Ok((staged_path, needs_uac, verified_sha256))
 }
@@ -1254,35 +1346,43 @@ fn download_https_wininet(
 ) -> Result<(), DownloadOutcome> {
     unsafe {
         let ua_w = to_wide_local(user_agent);
-        let h_inet = InternetOpenW(
+        let h_inet = InternetHandle::new(InternetOpenW(
             ua_w.as_ptr(),
             INTERNET_OPEN_TYPE_PRECONFIG,
             null(),
             null(),
             0,
-        );
-        if h_inet.is_null() {
-            return Err(DownloadOutcome::Failed(UpdateError::new(
+        ))
+        .ok_or_else(|| {
+            DownloadOutcome::Failed(UpdateError::new(
                 UpdateErrorKind::OfflineOrUnreachable,
                 "InternetOpenW failed",
-            )));
-        }
+            ))
+        })?;
+        configure_wininet_timeouts(h_inet.as_ptr(), 30_000);
 
         let url_w = to_wide_local(url);
         let flags = INTERNET_FLAG_SECURE | INTERNET_FLAG_RELOAD | INTERNET_FLAG_NO_CACHE_WRITE;
-        let h_url = InternetOpenUrlW(h_inet, url_w.as_ptr(), null(), 0, flags, 0);
-        if h_url.is_null() {
-            InternetCloseHandle(h_inet);
-            return Err(DownloadOutcome::Failed(UpdateError::new(
+        let h_url = InternetHandle::new(InternetOpenUrlW(
+            h_inet.as_ptr(),
+            url_w.as_ptr(),
+            null(),
+            0,
+            flags,
+            0,
+        ))
+        .ok_or_else(|| {
+            DownloadOutcome::Failed(UpdateError::new(
                 UpdateErrorKind::OfflineOrUnreachable,
                 "Download request failed",
-            )));
-        }
+            ))
+        })?;
+        verify_final_https_url(h_url.as_ptr()).map_err(DownloadOutcome::Failed)?;
 
         let mut status_code: u32 = 0;
         let mut status_len: u32 = std::mem::size_of::<u32>() as u32;
         if HttpQueryInfoW(
-            h_url,
+            h_url.as_ptr(),
             HTTP_QUERY_STATUS_CODE | HTTP_QUERY_FLAG_NUMBER,
             &mut status_code as *mut u32 as *mut _,
             &mut status_len,
@@ -1290,8 +1390,6 @@ fn download_https_wininet(
         ) != 0
             && status_code >= 400
         {
-            InternetCloseHandle(h_url);
-            InternetCloseHandle(h_inet);
             return Err(DownloadOutcome::Failed(UpdateError::new(
                 UpdateErrorKind::OfflineOrUnreachable,
                 format!("HTTP {}", status_code),
@@ -1301,7 +1399,7 @@ fn download_https_wininet(
         let mut content_len: u32 = 0;
         let mut cl_size: u32 = std::mem::size_of::<u32>() as u32;
         let total = if HttpQueryInfoW(
-            h_url,
+            h_url.as_ptr(),
             HTTP_QUERY_CONTENT_LENGTH | HTTP_QUERY_FLAG_NUMBER,
             &mut content_len as *mut u32 as *mut _,
             &mut cl_size,
@@ -1314,17 +1412,12 @@ fn download_https_wininet(
             expected_size
         };
 
-        let mut file = match File::create(dest) {
-            Ok(f) => f,
-            Err(e) => {
-                InternetCloseHandle(h_url);
-                InternetCloseHandle(h_inet);
-                return Err(DownloadOutcome::Failed(UpdateError::new(
-                    UpdateErrorKind::PermissionDenied,
-                    format!("Create file failed: {}", e),
-                )));
-            }
-        };
+        let mut file = File::create(dest).map_err(|e| {
+            DownloadOutcome::Failed(UpdateError::new(
+                UpdateErrorKind::PermissionDenied,
+                format!("Create file failed: {}", e),
+            ))
+        })?;
 
         let mut chunk = vec![0u8; 32 * 1024];
         let mut written = 0u64;
@@ -1340,7 +1433,7 @@ fn download_https_wininet(
             }
             let mut read: u32 = 0;
             let ok = InternetReadFile(
-                h_url,
+                h_url.as_ptr(),
                 chunk.as_mut_ptr() as *mut _,
                 chunk.len() as u32,
                 &mut read,
@@ -1395,8 +1488,6 @@ fn download_https_wininet(
 
         let _ = file.flush();
         drop(file);
-        InternetCloseHandle(h_url);
-        InternetCloseHandle(h_inet);
 
         if outcome.is_err() {
             let _ = fs::remove_file(dest);
@@ -1429,7 +1520,9 @@ fn apply_in_place_and_relaunch(
         .ok_or_else(|| UpdateError::new(UpdateErrorKind::Other, "Invalid executable filename"))?;
 
     let backup_exe = dir.join(format!("{}.old", fname));
-    let _ = fs::remove_file(&backup_exe);
+    if backup_exe.exists() {
+        let _ = crate::replace::safe_delete_exe_with_retries(&backup_exe, Some(current_exe), fname);
+    }
 
     // On Windows, a running `.exe` can be renamed (not overwritten) while open.
     fs::rename(current_exe, &backup_exe).map_err(|e| {
@@ -1443,7 +1536,9 @@ fn apply_in_place_and_relaunch(
 
     if let Err(e) = fs::rename(staged_path, current_exe) {
         // Roll back immediately so the app is never left broken
-        let _ = fs::rename(&backup_exe, current_exe);
+        if let Err(rb_err) = fs::rename(&backup_exe, current_exe) {
+            log_line(app_id, &format!("Rollback rename failed: {}", rb_err));
+        }
         let kind = if e.kind() == std::io::ErrorKind::PermissionDenied {
             UpdateErrorKind::PermissionDenied
         } else {
@@ -1455,17 +1550,34 @@ fn apply_in_place_and_relaunch(
         ));
     }
 
+    // Record `.old` in `pending_delete` as a crash-safe fallback; the relaunched process
+    // waits for our PID and removes `.old` cleanly on startup.
+    if let Err(e) = crate::replace::enqueue_pending_delete(&backup_exe, fname) {
+        log_line(app_id, &format!("pending_delete enqueue note: {}", e));
+    }
+
     log_line(
         app_id,
         &format!("Swapped {} -> launching updated binary", current_exe.display()),
     );
 
     let mut cmd = std::process::Command::new(current_exe);
-    cmd.arg("--restarting").current_dir(dir);
+    cmd.arg("--restarting")
+        .arg(format!("--wait-pid={}", std::process::id()))
+        .current_dir(dir);
     if let Err(e) = cmd.creation_flags(CREATE_NO_WINDOW).spawn() {
+        // Restore previous executable if the new binary failed to launch
+        let failed_tmp = dir.join(format!("{}.tmp", fname));
+        let _ = crate::replace::remove_temp_file_explicit(&failed_tmp);
+        if fs::rename(current_exe, &failed_tmp).is_ok() {
+            if let Err(rb_err) = fs::rename(&backup_exe, current_exe) {
+                log_line(app_id, &format!("Relaunch rollback rename failed: {}", rb_err));
+            }
+            let _ = crate::replace::remove_temp_file_explicit(&failed_tmp);
+        }
         return Err(UpdateError::new(
             UpdateErrorKind::Other,
-            format!("Updated exe installed, but relaunch failed: {}", e),
+            format!("Updated exe failed to launch (rolled back): {}", e),
         ));
     }
 
@@ -1522,45 +1634,46 @@ fn apply_with_uac_helper(
 fn wininet_get_text(url: &str, user_agent: &str) -> Result<String, UpdateError> {
     unsafe {
         let ua_w = to_wide_local(user_agent);
-        let h_inet = InternetOpenW(
+        let h_inet = InternetHandle::new(InternetOpenW(
             ua_w.as_ptr(),
             INTERNET_OPEN_TYPE_PRECONFIG,
             null(),
             null(),
             0,
-        );
-        if h_inet.is_null() {
-            return Err(UpdateError::new(
+        ))
+        .ok_or_else(|| {
+            UpdateError::new(
                 UpdateErrorKind::OfflineOrUnreachable,
                 "InternetOpenW failed",
-            ));
-        }
+            )
+        })?;
+        configure_wininet_timeouts(h_inet.as_ptr(), 20_000);
 
         let headers = "Accept: application/vnd.github+json\r\n";
         let headers_w = to_wide_local(headers);
         let url_w = to_wide_local(url);
         let flags = INTERNET_FLAG_SECURE | INTERNET_FLAG_RELOAD | INTERNET_FLAG_NO_CACHE_WRITE;
 
-        let h_url = InternetOpenUrlW(
-            h_inet,
+        let h_url = InternetHandle::new(InternetOpenUrlW(
+            h_inet.as_ptr(),
             url_w.as_ptr(),
             headers_w.as_ptr(),
             (headers_w.len().saturating_sub(1)) as u32,
             flags,
             0,
-        );
-        if h_url.is_null() {
-            InternetCloseHandle(h_inet);
-            return Err(UpdateError::new(
+        ))
+        .ok_or_else(|| {
+            UpdateError::new(
                 UpdateErrorKind::OfflineOrUnreachable,
                 "Network request failed",
-            ));
-        }
+            )
+        })?;
+        verify_final_https_url(h_url.as_ptr())?;
 
         let mut status_code: u32 = 0;
         let mut status_len: u32 = std::mem::size_of::<u32>() as u32;
         if HttpQueryInfoW(
-            h_url,
+            h_url.as_ptr(),
             HTTP_QUERY_STATUS_CODE | HTTP_QUERY_FLAG_NUMBER,
             &mut status_code as *mut u32 as *mut _,
             &mut status_len,
@@ -1568,8 +1681,6 @@ fn wininet_get_text(url: &str, user_agent: &str) -> Result<String, UpdateError> 
         ) != 0
             && status_code >= 400
         {
-            InternetCloseHandle(h_url);
-            InternetCloseHandle(h_inet);
             return Err(UpdateError::new(
                 UpdateErrorKind::OfflineOrUnreachable,
                 format!("HTTP {}", status_code),
@@ -1581,7 +1692,7 @@ fn wininet_get_text(url: &str, user_agent: &str) -> Result<String, UpdateError> 
         loop {
             let mut read: u32 = 0;
             let ok = InternetReadFile(
-                h_url,
+                h_url.as_ptr(),
                 chunk.as_mut_ptr() as *mut _,
                 chunk.len() as u32,
                 &mut read,
@@ -1594,9 +1705,6 @@ fn wininet_get_text(url: &str, user_agent: &str) -> Result<String, UpdateError> 
                 break;
             }
         }
-
-        InternetCloseHandle(h_url);
-        InternetCloseHandle(h_inet);
 
         String::from_utf8(buf)
             .map_err(|_| UpdateError::new(UpdateErrorKind::Other, "Non-UTF8 server response"))
@@ -1615,7 +1723,7 @@ fn load_snooze_state(app_id: &str) -> (Option<String>, Option<u64>) {
     let Ok(raw) = fs::read_to_string(path) else {
         return (None, None);
     };
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) else {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(raw.trim_start_matches('\u{feff}')) else {
         return (None, None);
     };
     let tag = v
@@ -1627,14 +1735,12 @@ fn load_snooze_state(app_id: &str) -> (Option<String>, Option<u64>) {
 }
 
 fn save_snooze_state(app_id: &str, tag: &str, until: u64) {
-    let dir = app_state_dir(app_id);
-    let _ = fs::create_dir_all(&dir);
-    let path = dir.join("updater_state.json");
+    let path = app_state_dir(app_id).join("updater_state.json");
     let payload = serde_json::json!({
         "snoozed_tag": tag,
         "snoozed_until": until,
     });
-    let _ = fs::write(path, payload.to_string());
+    let _ = crate::win::atomic_write(&path, payload.to_string().as_bytes());
 }
 
 fn log_line(app_id: &str, msg: &str) {
@@ -1781,6 +1887,27 @@ mod tests {
                 assert_eq!(err.kind, UpdateErrorKind::ChecksumMismatch);
             }
             _ => panic!("Expected ChecksumMismatch for tampered SHA-256"),
+        }
+
+        // 1b. Missing SHA-256 digest must also be blocked before staging succeeds
+        let missing_sha_info = UpdateInfo {
+            sha256: None,
+            ..bad_info.clone()
+        };
+        let res_missing = run_download_and_verify(
+            &cfg,
+            &missing_sha_info,
+            "test/1.0",
+            true,
+            &cancel,
+            &state,
+            &notify,
+        );
+        match res_missing {
+            Err(DownloadOutcome::Failed(err)) => {
+                assert_eq!(err.kind, UpdateErrorKind::ChecksumMismatch);
+            }
+            _ => panic!("Expected ChecksumMismatch when SHA-256 digest is absent"),
         }
 
         // 2. Matching SHA-256 must pass and stage a verified file
