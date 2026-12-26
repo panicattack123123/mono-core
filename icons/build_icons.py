@@ -31,11 +31,28 @@ DIST_DIR = ICONS_DIR / "dist"
 SCRATCH_ROOT = ROOT.parent
 
 # Neutral Studio icon palette
-BG_PLATE = (20, 20, 20, 255)      # #141414
-BORDER_PLATE = (46, 46, 46, 255)  # #2E2E2E
-FG_MAIN = (237, 237, 237, 255)    # #EDEDED
-FG_DIM = (128, 128, 128, 255)     # #808080
-OK_GREEN = (59, 165, 108, 255)    # #3BA56C (Neutral Studio Dark ok)
+BG_PLATE = (20, 20, 20, 255)        # #141414
+BORDER_PLATE = (46, 46, 46, 255)    # #2E2E2E
+BORDER_TRAY_16 = (63, 63, 63, 255)  # #3F3F3F (higher contrast for 16px dark tile)
+FG_MAIN = (237, 237, 237, 255)      # #EDEDED
+FG_DIM = (128, 128, 128, 255)       # #808080
+OK_GREEN = (59, 165, 108, 255)      # #3BA56C (Neutral Studio Dark ok)
+
+# Shared B3 "m." path segments in 64x64 space (even 5.9px stems, optically centered)
+MONO_M_PATH_64 = (
+    "M12 44V21.5H17.7V25"
+    "C19.2 22.5 21.5 21 24.4 21"
+    "C27.4 21 29.6 22.6 30.7 25.3"
+    "C32.2 22.5 34.7 21 37.9 21"
+    "C42.5 21 45.3 24.2 45.3 29.5"
+    "V44H39.4V30.4"
+    "C39.4 27.4 37.9 25.9 35.6 25.9"
+    "C33.2 25.9 31.6 27.6 31.6 30.7"
+    "V44H25.7V30.4"
+    "C25.7 27.4 24.2 25.9 21.9 25.9"
+    "C19.5 25.9 17.9 27.6 17.9 30.7"
+    "V44H12Z"
+)
 
 APPS = [
     ("mono", "monohub", "monohub.ico"),
@@ -64,8 +81,8 @@ def svg_wrapper_64(inner: str) -> str:
 
 MASTER_SVG_64 = {
     "mono": svg_wrapper_64(
-        '  <rect x="16" y="16" width="20" height="20" rx="4" fill="none" stroke="#808080" stroke-width="3.5"/>\n'
-        '  <rect x="38" y="38" width="10" height="10" rx="2.5" fill="#EDEDED"/>\n'
+        f'  <path d="{MONO_M_PATH_64}" fill="#EDEDED"/>\n'
+        '  <rect x="47.5" y="38.2" width="5.8" height="5.8" rx="1.5" fill="#EDEDED"/>\n'
     ),
     "bar": svg_wrapper_64(
         '  <rect x="15" y="18" width="34" height="5" rx="2.5" fill="#EDEDED"/>\n'
@@ -117,13 +134,15 @@ def svg_wrapper_16(inner: str) -> str:
 
 
 TRAY_SVG_16 = {
-    # Crisp hollow 8x8 square module + 3x3 solid anchor dot bottom-right
-    "mono": svg_wrapper_16(
-        '  <rect x="2" y="2" width="8" height="1" fill="#A8A8A8"/>\n'
-        '  <rect x="2" y="9" width="8" height="1" fill="#A8A8A8"/>\n'
-        '  <rect x="2" y="2" width="1" height="8" fill="#A8A8A8"/>\n'
-        '  <rect x="9" y="2" width="1" height="8" fill="#A8A8A8"/>\n'
-        '  <rect x="11" y="11" width="3" height="3" fill="#EDEDED"/>\n'
+    # B3 Dark Tile m.: self-contained dark rounded badge with crisp border + smooth m.
+    "mono": (
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16">\n'
+        '  <rect x="1" y="1" width="14" height="14" rx="3.5" fill="#141414" stroke="#3F3F3F" stroke-width="1"/>\n'
+        '  <g transform="scale(0.25)">\n'
+        f'    <path d="{MONO_M_PATH_64}" fill="#EDEDED"/>\n'
+        '    <rect x="47.5" y="38.2" width="5.8" height="5.8" rx="1.5" fill="#EDEDED"/>\n'
+        '  </g>\n'
+        '</svg>\n'
     ),
     # 3 pixel-snapped horizontal lines + anchor dot
     "bar": svg_wrapper_16(
@@ -194,8 +213,66 @@ TRAY_SVG_16 = {
 # 3. Exact rasterizers (pixel-snapped 16x16 + 4x supersampled module 32/48/64/256)
 # ─────────────────────────────────────────────────────────────────────────────
 
+def _mono_m_polygon_64(steps: int = 16) -> list[tuple[float, float]]:
+    """Sample the cubic Bezier curves of MONO_M_PATH_64 into a smooth polygon."""
+    pts: list[tuple[float, float]] = [(12.0, 44.0), (12.0, 21.5), (17.7, 21.5), (17.7, 25.0)]
+
+    def cubic(p1: tuple[float, float], p2: tuple[float, float], p3: tuple[float, float]) -> None:
+        x0, y0 = pts[-1]
+        x1, y1 = p1
+        x2, y2 = p2
+        x3, y3 = p3
+        for i in range(1, steps + 1):
+            t = i / steps
+            mt = 1.0 - t
+            x = mt**3 * x0 + 3 * mt**2 * t * x1 + 3 * mt * t**2 * x2 + t**3 * x3
+            y = mt**3 * y0 + 3 * mt**2 * t * y1 + 3 * mt * t**2 * y2 + t**3 * y3
+            pts.append((x, y))
+
+    cubic((19.2, 22.5), (21.5, 21.0), (24.4, 21.0))
+    cubic((27.4, 21.0), (29.6, 22.6), (30.7, 25.3))
+    cubic((32.2, 22.5), (34.7, 21.0), (37.9, 21.0))
+    cubic((42.5, 21.0), (45.3, 24.2), (45.3, 29.5))
+    pts.extend([(45.3, 44.0), (39.4, 44.0), (39.4, 30.4)])
+    cubic((39.4, 27.4), (37.9, 25.9), (35.6, 25.9))
+    cubic((33.2, 25.9), (31.6, 27.6), (31.6, 30.7))
+    pts.extend([(31.6, 44.0), (25.7, 44.0), (25.7, 30.4)])
+    cubic((25.7, 27.4), (24.2, 25.9), (21.9, 25.9))
+    cubic((19.5, 25.9), (17.9, 27.6), (17.9, 30.7))
+    pts.extend([(17.9, 44.0), (12.0, 44.0)])
+    return pts
+
+
+def _draw_mono_m_glyph(d: ImageDraw.ImageDraw, s: float, fg=FG_MAIN) -> None:
+    poly = [(x * s, y * s) for x, y in _mono_m_polygon_64()]
+    d.polygon(poly, fill=fg)
+    d.rounded_rectangle(
+        [47.5 * s, 38.2 * s, 53.3 * s, 44.0 * s],
+        radius=1.5 * s,
+        fill=fg,
+    )
+
+
 def render_16_tray(app: str, fg=FG_MAIN, dim=(168, 168, 168, 255)) -> Image.Image:
-    """Exact 1:1 pixel-snapped 16x16 tray glyph with zero outer frame and zero fractional strokes."""
+    """16x16 tray icon: B3 Dark Tile m. for mono, pixel-snapped glyphs for child apps."""
+    if app == "mono":
+        # 8x supersampled Dark Tile m. (self-contained dark badge visible on Dark & Light taskbars)
+        ss = 8
+        canvas = 16 * ss
+        s = canvas / 64.0
+        img = Image.new("RGBA", (canvas, canvas), (0, 0, 0, 0))
+        d = ImageDraw.Draw(img)
+        pad = round(0.5 * ss)
+        d.rounded_rectangle(
+            [pad, pad, canvas - pad - 1, canvas - pad - 1],
+            radius=round(3.5 * ss),
+            fill=BG_PLATE,
+            outline=BORDER_TRAY_16,
+            width=ss,
+        )
+        _draw_mono_m_glyph(d, s, FG_MAIN)
+        return img.resize((16, 16), Image.Resampling.LANCZOS)
+
     img = Image.new("RGBA", (16, 16), (0, 0, 0, 0))
     px = img.load()
 
@@ -205,13 +282,7 @@ def render_16_tray(app: str, fg=FG_MAIN, dim=(168, 168, 168, 255)) -> Image.Imag
                 if 0 <= xx < 16 and 0 <= yy < 16:
                     px[xx, yy] = col
 
-    if app == "mono":
-        rect(2, 2, 8, 1, dim)
-        rect(2, 9, 8, 1, dim)
-        rect(2, 2, 1, 8, dim)
-        rect(9, 2, 1, 8, dim)
-        rect(11, 11, 3, 3, fg)
-    elif app == "bar":
+    if app == "bar":
         rect(2, 3, 12, 2, fg)
         rect(2, 7, 8, 2, dim)
         rect(2, 11, 5, 2, dim)
@@ -272,11 +343,12 @@ def render_module(app: str, size: int, fg_main=FG_MAIN) -> Image.Image:
     pad = round(2 * s)
     rx = round(14 * s)
     bw = max(1, round(2 * s))
+    border_col = BORDER_TRAY_16 if (app == "mono" and size <= 32) else BORDER_PLATE
     d.rounded_rectangle(
         [pad, pad, canvas - pad - 1, canvas - pad - 1],
         radius=rx,
         fill=BG_PLATE,
-        outline=BORDER_PLATE,
+        outline=border_col,
         width=bw,
     )
 
@@ -299,8 +371,7 @@ def render_module(app: str, size: int, fg_main=FG_MAIN) -> Image.Image:
             d.ellipse([x - rad, y - rad, x + rad, y + rad], fill=col)
 
     if app == "mono":
-        rrect(16, 16, 20, 20, 4, outline=FG_DIM, width=3.5)
-        rrect(38, 38, 10, 10, 2.5, fill=FG_MAIN)
+        _draw_mono_m_glyph(d, s, FG_MAIN)
     elif app == "bar":
         rrect(15, 18, 34, 5, 2.5, fill=FG_MAIN)
         rrect(15, 29.5, 24, 5, 2.5, fill=FG_DIM)

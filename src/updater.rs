@@ -19,7 +19,7 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
@@ -332,6 +332,7 @@ pub struct UpdaterHandle {
     user_agent: String,
     trigger: Arc<AtomicBool>,
     cancel_download: Arc<AtomicBool>,
+    wake_signal: Arc<(Mutex<bool>, Condvar)>,
     on_update: Arc<dyn Fn() + Send + Sync>,
     // Legacy static-str friendly copies
     repo_str: String,
@@ -382,6 +383,7 @@ impl UpdaterHandle {
         let state = Arc::new(Mutex::new(initial_state));
         let trigger = Arc::new(AtomicBool::new(false));
         let cancel_download = Arc::new(AtomicBool::new(false));
+        let wake_signal = Arc::new((Mutex::new(false), Condvar::new()));
         let user_agent = format!("{}/{}", cfg.app_id, cfg.current_version);
         let on_update_arc: Arc<dyn Fn() + Send + Sync> = Arc::new(on_update);
         let cfg_arc = Arc::new(cfg);
@@ -397,21 +399,31 @@ impl UpdaterHandle {
         if !disabled_by_env {
             let st = state.clone();
             let trig = trigger.clone();
+            let wake = wake_signal.clone();
             let ua = user_agent.clone();
             let cfg_bg = cfg_arc.clone();
             let notify = on_update_arc.clone();
 
             std::thread::spawn(move || {
-                // Brief startup delay so startup stays instant and zero-network if closed quickly.
-                // Shorter delay in mock mode for rapid local testing.
-                let startup_ticks = if mock_mode { 5 } else { 40 };
-                let mut waited = 0u32;
-                while waited < startup_ticks && !stop_fn() {
-                    if trig.load(AtomicOrdering::Relaxed) {
-                        break;
+                let wait_interruptible = |dur: Duration| {
+                    let (lock, cvar) = &*wake;
+                    if let Ok(mut woken) = lock.lock() {
+                        if !*woken && !stop_fn() && !trig.load(AtomicOrdering::Relaxed) {
+                            let (guard, _) = cvar.wait_timeout(woken, dur).unwrap_or_else(|e| e.into_inner());
+                            woken = guard;
+                        }
+                        *woken = false;
                     }
-                    std::thread::sleep(Duration::from_millis(100));
-                    waited += 1;
+                };
+
+                // Brief startup delay so startup stays instant and zero-network if closed quickly.
+                let startup_delay = if mock_mode {
+                    Duration::from_millis(500)
+                } else {
+                    Duration::from_secs(4)
+                };
+                if !stop_fn() && !trig.load(AtomicOrdering::Relaxed) {
+                    wait_interruptible(startup_delay);
                 }
 
                 let mut last_auto_check: Option<Instant> = None;
@@ -512,12 +524,19 @@ impl UpdaterHandle {
                         }
                     }
 
-                    for _ in 0..20 {
-                        if stop_fn() || trig.load(AtomicOrdering::Relaxed) {
-                            break;
-                        }
-                        std::thread::sleep(Duration::from_millis(250));
+                    if stop_fn() || trig.load(AtomicOrdering::Relaxed) {
+                        continue;
                     }
+                    // Sleep cleanly on Condvar until next check interval (0 wakeups/sec in idle).
+                    let sleep_dur = if enabled_fn() {
+                        last_auto_check
+                            .map(|t| cfg_bg.check_interval.saturating_sub(t.elapsed()))
+                            .unwrap_or(cfg_bg.check_interval)
+                            .max(Duration::from_secs(5))
+                    } else {
+                        Duration::from_secs(3600)
+                    };
+                    wait_interruptible(sleep_dur);
                 }
             });
         }
@@ -531,6 +550,7 @@ impl UpdaterHandle {
             user_agent,
             trigger,
             cancel_download,
+            wake_signal,
             on_update: on_update_arc,
             repo_str,
             current_version_str,
@@ -551,6 +571,7 @@ impl UpdaterHandle {
             user_agent,
             trigger: Arc::new(AtomicBool::new(false)),
             cancel_download: Arc::new(AtomicBool::new(false)),
+            wake_signal: Arc::new((Mutex::new(false), Condvar::new())),
             on_update: Arc::new(|| {}),
             repo_str,
             current_version_str,
@@ -564,7 +585,25 @@ impl UpdaterHandle {
             }
         }
         self.trigger.store(true, AtomicOrdering::Relaxed);
+        let (lock, cvar) = &*self.wake_signal;
+        if let Ok(mut woken) = lock.lock() {
+            *woken = true;
+            cvar.notify_all();
+        }
     }
+}
+
+impl Drop for UpdaterHandle {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.wake_signal;
+        if let Ok(mut woken) = lock.lock() {
+            *woken = true;
+            cvar.notify_all();
+        }
+    }
+}
+
+impl UpdaterHandle {
 
     pub fn snapshot(&self) -> UpdateState {
         self.state.lock().map(|g| g.clone()).unwrap_or_default()
