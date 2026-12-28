@@ -2,6 +2,7 @@
 //! for the `mono` Windows utility suite.
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::Write;
@@ -9,7 +10,7 @@ use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering as AtomicOrdering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{
@@ -17,7 +18,7 @@ use windows_sys::Win32::Foundation::{
     ERROR_INVALID_PARAMETER, HANDLE, HWND, LPARAM, POINT, RECT, STILL_ACTIVE, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Graphics::Dwm::{
-    DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_CLOAKED,
+    DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_CLOAK, DWMWA_CLOAKED,
     DWMWA_EXTENDED_FRAME_BOUNDS, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
     DWMWCP_ROUND,
 };
@@ -44,15 +45,16 @@ use windows_sys::Win32::System::Registry::{
 };
 use windows_sys::Win32::System::Threading::{
     AttachThreadInput, CreateEventW, CreateMutexW, GetCurrentThreadId, GetExitCodeProcess,
-    OpenEventW, OpenMutexW, OpenProcess, SetEvent, WaitForMultipleObjects, WaitForSingleObject,
-    EVENT_MODIFY_STATE, INFINITE, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA,
-    PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+    OpenEventW, OpenMutexW, OpenProcess, ResetEvent, SetEvent, WaitForMultipleObjects,
+    WaitForSingleObject, EVENT_MODIFY_STATE, INFINITE, PROCESS_QUERY_LIMITED_INFORMATION,
+    PROCESS_SET_QUOTA, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
 };
 use windows_sys::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows_sys::Win32::UI::HiDpi::{
     GetDpiForMonitor, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
     MDT_EFFECTIVE_DPI,
 };
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows_sys::Win32::UI::Shell::{
     SHQueryUserNotificationState, QUERY_USER_NOTIFICATION_STATE, QUNS_PRESENTATION_MODE,
     QUNS_RUNNING_D3D_FULL_SCREEN,
@@ -61,15 +63,15 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, BringWindowToTop, ChangeWindowMessageFilter, DispatchMessageW,
     EnumChildWindows, EnumWindows, GetClassNameW, GetCursorPos, GetDesktopWindow,
     GetForegroundWindow, GetMessageW, GetShellWindow, GetWindowLongPtrW, GetWindowRect,
-    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed, PostMessageW,
-    PostThreadMessageW, RegisterWindowMessageW, SetForegroundWindow, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, TranslateMessage, ASFW_ANY, EVENT_OBJECT_DESTROY,
+    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed, PeekMessageW,
+    PostMessageW, PostThreadMessageW, RegisterWindowMessageW, SetForegroundWindow,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, ASFW_ANY, EVENT_OBJECT_DESTROY,
     EVENT_OBJECT_LOCATIONCHANGE, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
     EVENT_SYSTEM_MINIMIZESTART, GWL_EXSTYLE, GWL_STYLE, HWND_NOTOPMOST, HWND_TOPMOST,
-    MONITORINFOF_PRIMARY, MSG, MSGFLT_ADD, OBJID_WINDOW, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_RESTORE, SW_SHOWNOACTIVATE,
-    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_PAINT, WM_QUIT, WS_CAPTION, WS_EX_APPWINDOW,
-    WS_EX_TOOLWINDOW, WS_THICKFRAME,
+    MONITORINFOF_PRIMARY, MSG, MSGFLT_ADD, OBJID_WINDOW, PM_NOREMOVE, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_RESTORE,
+    SW_SHOWNOACTIVATE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_KILLFOCUS,
+    WM_PAINT, WM_QUIT, WM_SETFOCUS, WS_CAPTION, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_THICKFRAME,
 };
 
 const RUN_REG_PATH: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
@@ -600,6 +602,10 @@ fn is_hwnd_fullscreen_on_monitor(hwnd: HWND, mon: &MonitorBounds, ignore_hwnd: i
         if is_hwnd_cloaked(raw) {
             return false;
         }
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+        if (ex & WS_EX_TOOLWINDOW) != 0 {
+            return false;
+        }
         let Some(rect) = window_visual_rect(raw) else {
             return false;
         };
@@ -747,14 +753,24 @@ unsafe extern "system" fn win_event_fullscreen_proc(
             return;
         }
         let target_hwnd = st.watch_hwnd.load(AtomicOrdering::Relaxed);
-        if target_hwnd == 0 || hwnd as isize == target_hwnd {
+        if target_hwnd != 0 && hwnd as isize == target_hwnd {
             return;
         }
         if event == EVENT_OBJECT_LOCATIONCHANGE {
-            // Only inspect location changes of visible top-level windows on the same monitor.
+            // Only inspect location changes of visible top-level windows.
             if IsWindowVisible(hwnd) == 0 || is_shell_or_desktop_hwnd(hwnd as isize) {
                 return;
             }
+        }
+        if target_hwnd == 0 {
+            // Global foreground/fullscreen watch mode (e.g. monocap eco standby):
+            // wake on every foreground window switch or global fullscreen state transition.
+            let is_fs = query_fullscreen_state(0).is_fullscreen();
+            if event == EVENT_SYSTEM_FOREGROUND || st.last_fs != Some(is_fs) {
+                st.last_fs = Some(is_fs);
+                (st.on_change)(is_fs);
+            }
+            return;
         }
         let Some(mon) = monitor_for_hwnd(target_hwnd) else {
             return;
@@ -765,6 +781,83 @@ unsafe extern "system" fn win_event_fullscreen_proc(
             (st.on_change)(is_fs);
         }
     });
+}
+
+const WM_WATCHER_SYNC_HOOKS: u32 = WM_APP + 1;
+
+unsafe fn sync_watcher_hooks(
+    hooks: &mut [HWINEVENTHOOK; 4],
+    enabled: bool,
+    watch_hwnd: isize,
+) {
+    if !enabled {
+        for h in hooks.iter_mut() {
+            if !h.is_null() {
+                let _ = UnhookWinEvent(*h);
+                *h = null_mut();
+            }
+        }
+        return;
+    }
+
+    let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
+    if hooks[0].is_null() {
+        hooks[0] = SetWinEventHook(
+            EVENT_SYSTEM_FOREGROUND,
+            EVENT_SYSTEM_FOREGROUND,
+            null_mut(),
+            Some(win_event_fullscreen_proc),
+            0,
+            0,
+            flags,
+        );
+    }
+    if hooks[1].is_null() {
+        hooks[1] = SetWinEventHook(
+            EVENT_SYSTEM_MINIMIZESTART,
+            EVENT_SYSTEM_MINIMIZEEND,
+            null_mut(),
+            Some(win_event_fullscreen_proc),
+            0,
+            0,
+            flags,
+        );
+    }
+
+    // Only hook EVENT_OBJECT_LOCATIONCHANGE / DESTROY when watching a pinned window (`watch_hwnd != 0`).
+    // Global mode (`watch_hwnd == 0`, e.g. monocap eco standby) deliberately skips LOCATIONCHANGE
+    // because Windows emits it hundreds of times/sec for cursor & caret moves.
+    if watch_hwnd != 0 {
+        if hooks[2].is_null() {
+            hooks[2] = SetWinEventHook(
+                EVENT_OBJECT_LOCATIONCHANGE,
+                EVENT_OBJECT_LOCATIONCHANGE,
+                null_mut(),
+                Some(win_event_fullscreen_proc),
+                0,
+                0,
+                flags,
+            );
+        }
+        if hooks[3].is_null() {
+            hooks[3] = SetWinEventHook(
+                EVENT_OBJECT_DESTROY,
+                EVENT_OBJECT_DESTROY,
+                null_mut(),
+                Some(win_event_fullscreen_proc),
+                0,
+                0,
+                flags,
+            );
+        }
+    } else {
+        for slot in [2usize, 3usize] {
+            if !hooks[slot].is_null() {
+                let _ = UnhookWinEvent(hooks[slot]);
+                hooks[slot] = null_mut();
+            }
+        }
+    }
 }
 
 impl WinEventFullscreenWatcher {
@@ -782,66 +875,41 @@ impl WinEventFullscreenWatcher {
         let hwnd_bg = watch_hwnd_arc.clone();
 
         let join = std::thread::spawn(move || unsafe {
+            let mut msg: MSG = std::mem::zeroed();
+            // Force Win32 message queue creation before publishing thread_id.
+            PeekMessageW(&mut msg, null_mut(), 0, 0, PM_NOREMOVE);
             tid_bg.store(GetCurrentThreadId(), AtomicOrdering::SeqCst);
 
             WATCHER_TLS.with(|cell| {
                 *cell.borrow_mut() = Some(WatcherTls {
-                    active: act_bg,
-                    watch_hwnd: hwnd_bg,
+                    active: act_bg.clone(),
+                    watch_hwnd: hwnd_bg.clone(),
                     last_fs: None,
                     on_change: Box::new(on_change),
                 });
             });
 
-            let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
-            let h1 = SetWinEventHook(
-                EVENT_SYSTEM_FOREGROUND,
-                EVENT_SYSTEM_FOREGROUND,
-                null_mut(),
-                Some(win_event_fullscreen_proc),
-                0,
-                0,
-                flags,
-            );
-            let h2 = SetWinEventHook(
-                EVENT_SYSTEM_MINIMIZESTART,
-                EVENT_SYSTEM_MINIMIZEEND,
-                null_mut(),
-                Some(win_event_fullscreen_proc),
-                0,
-                0,
-                flags,
-            );
-            let h3 = SetWinEventHook(
-                EVENT_OBJECT_LOCATIONCHANGE,
-                EVENT_OBJECT_LOCATIONCHANGE,
-                null_mut(),
-                Some(win_event_fullscreen_proc),
-                0,
-                0,
-                flags,
-            );
-            let h4 = SetWinEventHook(
-                EVENT_OBJECT_DESTROY,
-                EVENT_OBJECT_DESTROY,
-                null_mut(),
-                Some(win_event_fullscreen_proc),
-                0,
-                0,
-                flags,
+            let mut hooks: [HWINEVENTHOOK; 4] = [null_mut(); 4];
+            sync_watcher_hooks(
+                &mut hooks,
+                act_bg.load(AtomicOrdering::Acquire),
+                hwnd_bg.load(AtomicOrdering::Acquire),
             );
 
-            let mut msg: MSG = std::mem::zeroed();
             while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+                if msg.message == WM_WATCHER_SYNC_HOOKS {
+                    sync_watcher_hooks(
+                        &mut hooks,
+                        act_bg.load(AtomicOrdering::Acquire),
+                        hwnd_bg.load(AtomicOrdering::Acquire),
+                    );
+                    continue;
+                }
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
 
-            for h in [h1, h2, h3, h4] {
-                if !h.is_null() {
-                    let _ = UnhookWinEvent(h);
-                }
-            }
+            sync_watcher_hooks(&mut hooks, false, 0);
             WATCHER_TLS.with(|cell| {
                 *cell.borrow_mut() = None;
             });
@@ -856,11 +924,27 @@ impl WinEventFullscreenWatcher {
     }
 
     pub fn set_active(&self, enabled: bool) {
-        self.active.store(enabled, AtomicOrdering::Relaxed);
+        let prev = self.active.swap(enabled, AtomicOrdering::Release);
+        if prev != enabled {
+            let tid = self.thread_id.load(AtomicOrdering::SeqCst);
+            if tid != 0 {
+                unsafe {
+                    let _ = PostThreadMessageW(tid, WM_WATCHER_SYNC_HOOKS, 0, 0);
+                }
+            }
+        }
     }
 
     pub fn set_watch_hwnd(&self, hwnd: isize) {
-        self.watch_hwnd.store(hwnd, AtomicOrdering::Relaxed);
+        let prev = self.watch_hwnd.swap(hwnd, AtomicOrdering::Release);
+        if (prev == 0) != (hwnd == 0) {
+            let tid = self.thread_id.load(AtomicOrdering::SeqCst);
+            if tid != 0 {
+                unsafe {
+                    let _ = PostThreadMessageW(tid, WM_WATCHER_SYNC_HOOKS, 0, 0);
+                }
+            }
+        }
     }
 }
 
@@ -1110,6 +1194,65 @@ pub struct RevealOutcome {
     pub focused: bool,
 }
 
+#[derive(Clone, Copy)]
+struct SavedHiddenState {
+    pos: Option<(i32, i32)>,
+    was_toolwindow: bool,
+}
+
+fn hidden_state_map() -> &'static Mutex<HashMap<isize, SavedHiddenState>> {
+    static MAP: OnceLock<Mutex<HashMap<isize, SavedHiddenState>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Applies or removes DWM cloaking (`DWMWA_CLOAK`) on a top-level Win32 window.
+pub fn set_window_cloaked(hwnd_raw: isize, cloaked: bool) {
+    if hwnd_raw == 0 {
+        return;
+    }
+    unsafe {
+        let val: u32 = if cloaked { 1 } else { 0 };
+        let _ = DwmSetWindowAttribute(
+            hwnd_raw as HWND,
+            DWMWA_CLOAK as u32,
+            &val as *const u32 as *const _,
+            std::mem::size_of::<u32>() as u32,
+        );
+    }
+}
+
+/// Restores non-toolwindow style (or enforces toolwindow style) while the window is cloaked
+/// so Windows Taskbar & Alt+Tab update cleanly with zero visual flash.
+unsafe fn sync_toolwindow_style_while_cloaked(hwnd: HWND, want_toolwindow: bool) {
+    let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+    let has_tool = (ex & WS_EX_TOOLWINDOW as isize) != 0;
+    let new_ex = if want_toolwindow {
+        (ex | WS_EX_TOOLWINDOW as isize) & !(WS_EX_APPWINDOW as isize)
+    } else {
+        (ex & !(WS_EX_TOOLWINDOW as isize)) | WS_EX_APPWINDOW as isize
+    };
+    if new_ex != ex {
+        // Explorer Taskbar / Alt+Tab only refreshes button state across a WS_VISIBLE transition.
+        let was_vis = IsWindowVisible(hwnd) != 0;
+        if was_vis {
+            ShowWindow(hwnd, SW_HIDE);
+        }
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_ex);
+        SetWindowPos(
+            hwnd,
+            null_mut(),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        );
+        if was_vis || !has_tool {
+            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        }
+    }
+}
+
 /// Unified fullscreen-aware window reveal with Per-Monitor DPI v2 placement,
 /// safe post-show `HWND_TOPMOST` elevation, and non-disruptive Exclusive D3D handling.
 pub fn show_window_fullscreen_aware(hwnd_raw: isize, opts: RevealOptions) -> RevealOutcome {
@@ -1119,6 +1262,9 @@ pub fn show_window_fullscreen_aware(hwnd_raw: isize, opts: RevealOptions) -> Rev
     let hwnd = hwnd_raw as HWND;
     let prev_fg_hwnd = capture_external_foreground(hwnd_raw);
     let fs = query_fullscreen_state(hwnd_raw);
+    if let Ok(mut map) = hidden_state_map().lock() {
+        map.remove(&hwnd_raw);
+    }
 
     let mon = match opts.monitor {
         MonitorTarget::ActiveOrCursor => active_monitor_for_hotkey(hwnd_raw),
@@ -1127,6 +1273,11 @@ pub fn show_window_fullscreen_aware(hwnd_raw: isize, opts: RevealOptions) -> Rev
 
     let mut target_hmonitor = 0;
     let mut target_fs = false;
+
+    unsafe {
+        EnableWindow(hwnd, 1);
+        sync_toolwindow_style_while_cloaked(hwnd, opts.toolwindow);
+    }
 
     if let Some(mon) = mon {
         target_hmonitor = mon.hmonitor;
@@ -1217,10 +1368,6 @@ pub fn show_window_fullscreen_aware(hwnd_raw: isize, opts: RevealOptions) -> Rev
         }
     }
 
-    if opts.toolwindow {
-        set_toolwindow_style(hwnd_raw);
-    }
-
     let want_topmost = opts.always_topmost || target_fs;
     let over_exclusive_d3d =
         fs.kind == FullscreenKind::ExclusiveD3d && (target_hmonitor == 0 || fs.hmonitor == target_hmonitor);
@@ -1232,7 +1379,7 @@ pub fn show_window_fullscreen_aware(hwnd_raw: isize, opts: RevealOptions) -> Rev
             ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         }
 
-        // Raise z-order AFTER the window is visible so it reliably lands above borderless/F11 fullscreen.
+        // Raise z-order AFTER positioning, then uncloak for zero visual jump/flash.
         SetWindowPos(
             hwnd,
             if want_topmost { HWND_TOPMOST } else { HWND_NOTOPMOST },
@@ -1242,6 +1389,7 @@ pub fn show_window_fullscreen_aware(hwnd_raw: isize, opts: RevealOptions) -> Rev
             0,
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
         );
+        set_window_cloaked(hwnd_raw, false);
 
         // Over Borderless Fullscreen / Flip Model / F11 / Desktop: acquire focus cleanly
         // (does NOT minimize Borderless/Flip windows) so mouse, keyboard, and Esc work immediately.
@@ -1276,6 +1424,63 @@ pub fn show_window_fullscreen_aware(hwnd_raw: isize, opts: RevealOptions) -> Rev
         topmost_applied: want_topmost,
         target_hmonitor,
         focused: get_foreground_hwnd() == hwnd_raw,
+    }
+}
+
+/// Restores a previously hidden pinned window without stealing focus (e.g. after fullscreen ends),
+/// uncloaking it and restoring its saved on-screen position.
+pub fn show_hwnd_noactivate_topmost(hwnd_raw: isize) {
+    if hwnd_raw == 0 {
+        return;
+    }
+    let hwnd = hwnd_raw as HWND;
+    let saved = hidden_state_map()
+        .lock()
+        .ok()
+        .and_then(|mut m| m.remove(&hwnd_raw));
+
+    unsafe {
+        EnableWindow(hwnd, 1);
+        if let Some(st) = saved {
+            sync_toolwindow_style_while_cloaked(hwnd, st.was_toolwindow);
+            if let Some((x, y)) = st.pos {
+                let mut cur = RECT {
+                    left: 0,
+                    top: 0,
+                    right: 0,
+                    bottom: 0,
+                };
+                let is_offscreen = GetWindowRect(hwnd, &mut cur) != 0 && cur.left <= -16000;
+                if is_offscreen {
+                    SetWindowPos(
+                        hwnd,
+                        null_mut(),
+                        x,
+                        y,
+                        0,
+                        0,
+                        SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                }
+            }
+        }
+        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        );
+        set_window_cloaked(hwnd_raw, false);
+        RedrawWindow(
+            hwnd,
+            null(),
+            null_mut(),
+            RDW_INVALIDATE | RDW_FRAME | RDW_ALLCHILDREN | RDW_INTERNALPAINT,
+        );
     }
 }
 
@@ -1316,24 +1521,43 @@ pub fn is_window_visible(hwnd_raw: isize) -> bool {
     if hwnd_raw == 0 {
         return false;
     }
-    unsafe { IsWindowVisible(hwnd_raw as HWND) != 0 && IsIconic(hwnd_raw as HWND) == 0 }
+    unsafe {
+        IsWindowVisible(hwnd_raw as HWND) != 0
+            && IsIconic(hwnd_raw as HWND) == 0
+            && !is_hwnd_cloaked(hwnd_raw)
+    }
 }
 
-/// Moves the window off-screen before Frame 0 when starting `--minimized`,
-/// so `eframe`'s automatic Frame 0 `set_visible(true)` never flashes on-screen.
+/// Cloaks and parks the window off-screen before Frame 0 when starting `--minimized`,
+/// so `eframe`'s automatic Frame 0 `set_visible(true)` never flashes on-screen or taskbar.
 pub fn park_hwnd_offscreen(hwnd_raw: isize) {
     if hwnd_raw == 0 {
         return;
     }
+    let hwnd = hwnd_raw as HWND;
     unsafe {
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let was_toolwindow = (ex & WS_EX_TOOLWINDOW as isize) != 0;
+        if let Ok(mut map) = hidden_state_map().lock() {
+            map.entry(hwnd_raw).or_insert(SavedHiddenState {
+                pos: None,
+                was_toolwindow,
+            });
+        }
+        set_window_cloaked(hwnd_raw, true);
+        EnableWindow(hwnd, 0);
+        let new_ex = (ex | WS_EX_TOOLWINDOW as isize) & !(WS_EX_APPWINDOW as isize);
+        if new_ex != ex {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_ex);
+        }
         SetWindowPos(
-            hwnd_raw as HWND,
+            hwnd,
             null_mut(),
             -32000,
             -32000,
             0,
             0,
-            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
         );
     }
 }
@@ -1412,12 +1636,78 @@ pub fn show_hwnd_on_cursor_monitor(hwnd_raw: isize, topmost: bool) {
     );
 }
 
+/// Hides `hwnd_raw` from screen, taskbar, Alt+Tab, and input while keeping `WS_VISIBLE`
+/// under `DWMWA_CLOAK = 1` + `WS_EX_TOOLWINDOW` + off-screen parking.
+///
+/// Why not plain `ShowWindow(SW_HIDE)`? In `eframe 0.29` / `winit 0.30`, any repaint scheduled
+/// before or after hiding (e.g. `CloseRequested`, `Focused(false)`, `repaint_on_widget_change`,
+/// or a pending `request_repaint_after` timer) sets `ControlFlow::Poll` and calls
+/// `RedrawWindow(RDW_INTERNALPAINT)`. Windows drops `RDW_INTERNALPAINT` when `WS_VISIBLE == 0`,
+/// so `RedrawRequested` never fires and `winit` spins a full CPU core at 100% forever.
+/// Keeping `WS_VISIBLE == 1` while DWM-cloaked lets Windows deliver that final `WM_PAINT`
+/// immediately so `eframe` cleanly returns `ControlFlow::Wait` (0.0% CPU, all threads Wait).
 pub fn hide_hwnd(hwnd_raw: isize) {
     if hwnd_raw == 0 {
         return;
     }
+    let hwnd = hwnd_raw as HWND;
     unsafe {
-        ShowWindow(hwnd_raw as HWND, SW_HIDE);
+        let already_cloaked = is_hwnd_cloaked(hwnd_raw);
+        let was_fg = GetForegroundWindow() == hwnd;
+
+        if !already_cloaked {
+            let mut rect = RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            let pos = if GetWindowRect(hwnd, &mut rect) != 0 && rect.left > -16000 {
+                Some((rect.left, rect.top))
+            } else {
+                None
+            };
+            let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            let was_toolwindow = (ex & WS_EX_TOOLWINDOW as isize) != 0;
+            if let Ok(mut map) = hidden_state_map().lock() {
+                map.insert(
+                    hwnd_raw,
+                    SavedHiddenState {
+                        pos,
+                        was_toolwindow,
+                    },
+                );
+            }
+        }
+
+        // 1. Cloak via DWM first so there is zero visual flash during taskbar removal.
+        set_window_cloaked(hwnd_raw, true);
+        EnableWindow(hwnd, 0);
+
+        // 2. Brief SW_HIDE removes the Taskbar / Alt+Tab button cleanly, then swap to
+        //    WS_EX_TOOLWINDOW and restore WS_VISIBLE while cloaked + off-screen + disabled.
+        ShowWindow(hwnd, SW_HIDE);
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let new_ex = (ex | WS_EX_TOOLWINDOW as isize) & !(WS_EX_APPWINDOW as isize);
+        if new_ex != ex {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_ex);
+        }
+        SetWindowPos(
+            hwnd,
+            null_mut(),
+            -32000,
+            -32000,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+        );
+
+        // 3. Clear eframe's initial `focused_viewport = Some(ROOT)` when started `--minimized`
+        //    (never focused) so desktop DeviceEvent::MouseMotion never triggers hidden repaints.
+        if !was_fg {
+            PostMessageW(hwnd, WM_SETFOCUS, 0, 0);
+            PostMessageW(hwnd, WM_KILLFOCUS, 0, 0);
+        }
     }
 }
 
@@ -1443,20 +1733,311 @@ pub fn spawn_hidden_poll_guard(
 ) {
 }
 
-/// Returns `true` when `--no-tray` was passed on the command line or when `monohub`
-/// is running with child-tray suppression enabled (`Local\monohub_hide_child_trays`).
-pub fn should_hide_child_tray() -> bool {
-    if std::env::args().any(|a| a == "--no-tray") {
-        return true;
-    }
+/// Canonical named Win32 mutex held by `monohub` while child tray icons should stay hidden.
+pub const HIDE_CHILD_TRAYS_MUTEX: &str = "Local\\monohub_hide_child_trays";
+const CHILD_TRAYS_HIDDEN_EVENT: &str = "Local\\monohub_child_trays_hidden";
+const CHILD_TRAYS_VISIBLE_EVENT: &str = "Local\\monohub_child_trays_visible";
+const PERMISSIVE_LOCAL_SDDL: &str = "D:(A;;GA;;;AU)S:(ML;;NW;;;LW)";
+
+static NO_TRAY_CLI: OnceLock<bool> = OnceLock::new();
+
+fn create_permissive_named_event(name: &str, manual_reset: bool, initial_state: bool) -> HANDLE {
+    let sddl_w = to_wide(PERMISSIVE_LOCAL_SDDL);
+    let name_w = to_wide(name);
     unsafe {
-        let name = to_wide("Local\\monohub_hide_child_trays");
+        let mut sd: *mut core::ffi::c_void = null_mut();
+        let has_sd = ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl_w.as_ptr(),
+            SDDL_REVISION_1,
+            &mut sd,
+            null_mut(),
+        ) != 0;
+        let mut sa = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: sd,
+            bInheritHandle: 0,
+        };
+        let sa_ptr = if has_sd { &mut sa as *mut _ } else { null_mut() };
+        let h = CreateEventW(
+            sa_ptr,
+            if manual_reset { 1 } else { 0 },
+            if initial_state { 1 } else { 0 },
+            name_w.as_ptr(),
+        );
+        if has_sd && !sd.is_null() {
+            LocalFree(sd as _);
+        }
+        h
+    }
+}
+
+fn create_permissive_named_mutex(name: &str, initial_owner: bool) -> HANDLE {
+    let sddl_w = to_wide(PERMISSIVE_LOCAL_SDDL);
+    let name_w = to_wide(name);
+    unsafe {
+        let mut sd: *mut core::ffi::c_void = null_mut();
+        let has_sd = ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl_w.as_ptr(),
+            SDDL_REVISION_1,
+            &mut sd,
+            null_mut(),
+        ) != 0;
+        let mut sa = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: sd,
+            bInheritHandle: 0,
+        };
+        let sa_ptr = if has_sd { &mut sa as *mut _ } else { null_mut() };
+        let h = CreateMutexW(
+            sa_ptr,
+            if initial_owner { 1 } else { 0 },
+            name_w.as_ptr(),
+        );
+        if has_sd && !sd.is_null() {
+            LocalFree(sd as _);
+        }
+        h
+    }
+}
+
+fn signal_child_tray_events(ev_hide_name: &str, ev_show_name: &str, hide: bool) {
+    let ev_hide = create_permissive_named_event(ev_hide_name, true, false);
+    let ev_show = create_permissive_named_event(ev_show_name, true, false);
+    unsafe {
+        if hide {
+            if !ev_show.is_null() {
+                let _ = ResetEvent(ev_show);
+            }
+            if !ev_hide.is_null() {
+                let _ = SetEvent(ev_hide);
+            }
+        } else {
+            if !ev_hide.is_null() {
+                let _ = ResetEvent(ev_hide);
+            }
+            if !ev_show.is_null() {
+                let _ = SetEvent(ev_show);
+            }
+        }
+        if !ev_hide.is_null() {
+            let _ = CloseHandle(ev_hide);
+        }
+        if !ev_show.is_null() {
+            let _ = CloseHandle(ev_show);
+        }
+    }
+}
+
+fn is_named_mutex_present(mutex_name: &str) -> bool {
+    unsafe {
+        let name = to_wide(mutex_name);
         let h = OpenMutexW(0x0010_0000, 0, name.as_ptr());
         if !h.is_null() {
             let _ = CloseHandle(h);
             true
         } else {
-            false
+            GetLastError() == ERROR_ACCESS_DENIED
+        }
+    }
+}
+
+/// Returns `true` when `--no-tray` was passed on the command line.
+pub fn has_no_tray_cli_flag() -> bool {
+    *NO_TRAY_CLI.get_or_init(|| std::env::args().any(|a| a == "--no-tray"))
+}
+
+/// Returns `true` when `--no-tray` was passed on the command line or when `monohub`
+/// is running with child-tray suppression enabled (`Local\monohub_hide_child_trays`).
+pub fn should_hide_child_tray() -> bool {
+    if has_no_tray_cli_flag() {
+        return true;
+    }
+    is_named_mutex_present(HIDE_CHILD_TRAYS_MUTEX)
+}
+
+/// Kernel-managed mutex held while `monohub` wants child `mono` utilities to hide
+/// their individual system tray icons, paired with permissive cross-integrity Win32
+/// events so hidden zero-idle child apps wake immediately on acquire/drop.
+/// Automatically released by Windows if `monohub` exits or terminates.
+pub struct ChildTraySuppressor {
+    handle: HANDLE,
+    ev_hide_name: String,
+    ev_show_name: String,
+}
+
+unsafe impl Send for ChildTraySuppressor {}
+unsafe impl Sync for ChildTraySuppressor {}
+
+impl ChildTraySuppressor {
+    pub fn acquire() -> Option<Self> {
+        Self::acquire_named(
+            HIDE_CHILD_TRAYS_MUTEX,
+            CHILD_TRAYS_HIDDEN_EVENT,
+            CHILD_TRAYS_VISIBLE_EVENT,
+        )
+    }
+
+    fn acquire_named(mutex_name: &str, ev_hide_name: &str, ev_show_name: &str) -> Option<Self> {
+        let handle = create_permissive_named_mutex(mutex_name, false);
+        if handle.is_null() {
+            None
+        } else {
+            // Mutex must exist before signaling ev_hide so woken children observe it.
+            signal_child_tray_events(ev_hide_name, ev_show_name, true);
+            Some(Self {
+                handle,
+                ev_hide_name: ev_hide_name.to_string(),
+                ev_show_name: ev_show_name.to_string(),
+            })
+        }
+    }
+}
+
+impl Drop for ChildTraySuppressor {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.handle.is_null() {
+                let _ = CloseHandle(self.handle);
+                self.handle = null_mut();
+            }
+        }
+        // Mutex must be closed before signaling ev_show so woken children observe it gone.
+        signal_child_tray_events(&self.ev_hide_name, &self.ev_show_name, false);
+    }
+}
+
+/// Edge-triggered background watcher that wakes a hidden zero-idle child app ONLY when
+/// `should_hide_child_tray()` transitions (e.g. `monohub` starts after child apps during
+/// Windows boot, toggles "Single tray icon", exits, or crashes).
+///
+/// - Normal `monohub` start / toggle / exit: wakes in <1 ms via named Win32 events.
+/// - Hard `monohub` crash or legacy `monohub`: recovers within <=1.5 s via fallback wait.
+/// - Steady state: zero `WM_PAINT` wakes, zero OpenGL redraws, ~0.0% CPU.
+pub struct ChildTraySyncWatcher {
+    stop_event: HANDLE,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+unsafe impl Send for ChildTraySyncWatcher {}
+unsafe impl Sync for ChildTraySyncWatcher {}
+
+impl ChildTraySyncWatcher {
+    /// Spawns the watcher using the `initial_hidden` state already applied during app init
+    /// (preventing any startup TOCTOU gap). Returns `None` when `--no-tray` is active.
+    pub fn spawn(
+        initial_hidden: bool,
+        on_change: impl Fn(bool) + Send + 'static,
+    ) -> Option<Self> {
+        if has_no_tray_cli_flag() {
+            return None;
+        }
+        Self::spawn_named(
+            initial_hidden,
+            HIDE_CHILD_TRAYS_MUTEX.to_string(),
+            CHILD_TRAYS_HIDDEN_EVENT.to_string(),
+            CHILD_TRAYS_VISIBLE_EVENT.to_string(),
+            1500,
+            on_change,
+        )
+    }
+
+    fn spawn_named(
+        initial_hidden: bool,
+        mutex_name: String,
+        ev_hide_name: String,
+        ev_show_name: String,
+        fallback_poll_ms: u32,
+        on_change: impl Fn(bool) + Send + 'static,
+    ) -> Option<Self> {
+        let stop_raw = unsafe {
+            let ev = CreateEventW(null(), 1, 0, null());
+            if ev.is_null() {
+                return None;
+            }
+            ev as usize
+        };
+
+        let join = std::thread::spawn(move || {
+            let stop_ev = stop_raw as HANDLE;
+            let ev_hide = create_permissive_named_event(&ev_hide_name, true, false);
+            let ev_show = create_permissive_named_event(&ev_show_name, true, false);
+
+            let mut last_hidden = initial_hidden;
+
+            // Close any TOCTOU window between app init and watcher startup.
+            let now = is_named_mutex_present(&mutex_name);
+            if now != last_hidden {
+                last_hidden = now;
+                on_change(now);
+            }
+
+            loop {
+                let target_ev = if last_hidden { ev_show } else { ev_hide };
+                let wait_res = unsafe {
+                    if !target_ev.is_null() {
+                        let handles = [stop_ev, target_ev];
+                        WaitForMultipleObjects(2, handles.as_ptr(), 0, fallback_poll_ms)
+                    } else {
+                        WaitForSingleObject(stop_ev, fallback_poll_ms)
+                    }
+                };
+                if wait_res == WAIT_OBJECT_0 {
+                    break;
+                }
+
+                let now = is_named_mutex_present(&mutex_name);
+                if now != last_hidden {
+                    last_hidden = now;
+                    on_change(now);
+                } else if !target_ev.is_null() && wait_res == WAIT_OBJECT_0 + 1 {
+                    // Clear stale manual-reset signal (e.g. left behind after a monohub crash)
+                    // so we never spin, then immediately re-check in case monohub signaled concurrently.
+                    unsafe {
+                        let _ = ResetEvent(target_ev);
+                    }
+                    let recheck = is_named_mutex_present(&mutex_name);
+                    if recheck != last_hidden {
+                        last_hidden = recheck;
+                        unsafe {
+                            let _ = SetEvent(target_ev);
+                        }
+                        on_change(recheck);
+                    }
+                }
+            }
+
+            unsafe {
+                if !ev_hide.is_null() {
+                    let _ = CloseHandle(ev_hide);
+                }
+                if !ev_show.is_null() {
+                    let _ = CloseHandle(ev_show);
+                }
+            }
+        });
+
+        Some(Self {
+            stop_event: stop_raw as HANDLE,
+            join: Some(join),
+        })
+    }
+}
+
+impl Drop for ChildTraySyncWatcher {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.stop_event.is_null() {
+                let _ = SetEvent(self.stop_event);
+            }
+        }
+        if let Some(j) = self.join.take() {
+            let _ = j.join();
+        }
+        unsafe {
+            if !self.stop_event.is_null() {
+                let _ = CloseHandle(self.stop_event);
+                self.stop_event = null_mut();
+            }
         }
     }
 }
@@ -1948,5 +2529,106 @@ mod tests {
             0,
             true,
         ));
+    }
+
+    #[test]
+    fn child_tray_watcher_wakes_immediately_on_suppressor_acquire_and_drop() {
+        let pid = std::process::id();
+        let mtx = format!("Local\\mono_test_hide_mtx_{}", pid);
+        let ev_hide = format!("Local\\mono_test_ev_hide_{}", pid);
+        let ev_show = format!("Local\\mono_test_ev_show_{}", pid);
+
+        let (tx, rx) = std::sync::mpsc::channel::<bool>();
+        // Long fallback poll proves wakeups come from Win32 events, not polling.
+        let watcher = ChildTraySyncWatcher::spawn_named(
+            false,
+            mtx.clone(),
+            ev_hide.clone(),
+            ev_show.clone(),
+            10_000,
+            move |hide| {
+                let _ = tx.send(hide);
+            },
+        )
+        .expect("spawn watcher");
+
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(rx.try_recv().is_err(), "no spurious wake before suppressor exists");
+
+        // Simulate monohub starting AFTER child app
+        let sup = ChildTraySuppressor::acquire_named(&mtx, &ev_hide, &ev_show)
+            .expect("acquire suppressor");
+        assert_eq!(
+            rx.recv_timeout(Duration::from_millis(500)).ok(),
+            Some(true),
+            "watcher must wake promptly when suppressor is acquired"
+        );
+
+        // Simulate monohub closing or disabling "Single tray icon"
+        drop(sup);
+        assert_eq!(
+            rx.recv_timeout(Duration::from_millis(500)).ok(),
+            Some(false),
+            "watcher must wake promptly when suppressor is dropped"
+        );
+
+        // Simulate toggling back ON again
+        let sup2 = ChildTraySuppressor::acquire_named(&mtx, &ev_hide, &ev_show)
+            .expect("re-acquire suppressor");
+        assert_eq!(
+            rx.recv_timeout(Duration::from_millis(500)).ok(),
+            Some(true),
+            "watcher must wake promptly on second acquire"
+        );
+
+        drop(sup2);
+        assert_eq!(
+            rx.recv_timeout(Duration::from_millis(500)).ok(),
+            Some(false),
+        );
+        drop(watcher);
+    }
+
+    #[test]
+    fn child_tray_watcher_recovers_after_unclean_crash_without_spinning() {
+        let pid = std::process::id();
+        let mtx = format!("Local\\mono_test_crash_mtx_{}", pid);
+        let ev_hide = format!("Local\\mono_test_crash_hide_{}", pid);
+        let ev_show = format!("Local\\mono_test_crash_show_{}", pid);
+
+        // Simulate monohub owning mutex + ev_hide signaled, then crashing (mutex closed without signaling ev_show).
+        let raw_mtx = create_permissive_named_mutex(&mtx, false);
+        assert!(!raw_mtx.is_null());
+        signal_child_tray_events(&ev_hide, &ev_show, true);
+
+        let (tx, rx) = std::sync::mpsc::channel::<bool>();
+        let watcher = ChildTraySyncWatcher::spawn_named(
+            true,
+            mtx.clone(),
+            ev_hide.clone(),
+            ev_show.clone(),
+            80,
+            move |hide| {
+                let _ = tx.send(hide);
+            },
+        )
+        .expect("spawn watcher");
+
+        std::thread::sleep(Duration::from_millis(30));
+        unsafe {
+            let _ = CloseHandle(raw_mtx);
+        }
+
+        assert_eq!(
+            rx.recv_timeout(Duration::from_millis(500)).ok(),
+            Some(false),
+            "watcher must recover via fallback poll after unclean crash"
+        );
+        // After recovery, stale ev_hide must be cleared (no spin / duplicate events).
+        assert!(
+            rx.recv_timeout(Duration::from_millis(200)).is_err(),
+            "stale ev_hide must not trigger spurious wakes"
+        );
+        drop(watcher);
     }
 }
