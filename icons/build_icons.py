@@ -63,6 +63,7 @@ APPS = [
     ("vpn", "monovpn", "monovpn.ico"),
     ("cap", "monocap", "monocap.ico"),
     ("press", "monopress", "monopress.ico"),
+    ("drop", "monodrop", "monodrop.ico"),
 ]
 
 
@@ -117,6 +118,10 @@ MASTER_SVG_64 = {
     "press": svg_wrapper_64(
         '  <rect x="30" y="16" width="4" height="32" rx="2" fill="#EDEDED"/>\n'
         '  <path d="M14 32H24M19.5 26.5L25 32L19.5 37.5M50 32H40M44.5 26.5L39 32L44.5 37.5" fill="none" stroke="#808080" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>\n'
+    ),
+    "drop": svg_wrapper_64(
+        '  <path d="M23 45V19M16.5 25.5L23 19L29.5 25.5" fill="none" stroke="#808080" stroke-width="4.2" stroke-linecap="round" stroke-linejoin="round"/>\n'
+        '  <path d="M41 19V45M34.5 38.5L41 45L47.5 38.5" fill="none" stroke="#EDEDED" stroke-width="4.2" stroke-linecap="round" stroke-linejoin="round"/>\n'
     ),
 }
 
@@ -205,6 +210,15 @@ TRAY_SVG_16 = {
         '  <rect x="4" y="6" width="1" height="4" fill="#A8A8A8"/>\n'
         '  <rect x="10" y="7" width="4" height="2" fill="#A8A8A8"/>\n'
         '  <rect x="11" y="6" width="1" height="4" fill="#A8A8A8"/>\n'
+    ),
+    # Crisp bidirectional up/down drop arrows
+    "drop": svg_wrapper_16(
+        '  <rect x="4" y="3" width="2" height="10" fill="#A8A8A8"/>\n'
+        '  <rect x="3" y="4" width="4" height="1" fill="#A8A8A8"/>\n'
+        '  <rect x="2" y="5" width="6" height="1" fill="#A8A8A8"/>\n'
+        '  <rect x="10" y="3" width="2" height="10" fill="#EDEDED"/>\n'
+        '  <rect x="9" y="11" width="4" height="1" fill="#EDEDED"/>\n'
+        '  <rect x="8" y="10" width="6" height="1" fill="#EDEDED"/>\n'
     ),
 }
 
@@ -327,6 +341,9 @@ def render_16_tray(app: str, fg=FG_MAIN, dim=(168, 168, 168, 255)) -> Image.Imag
         rect(7, 2, 2, 12, fg)
         rect(2, 7, 4, 2, dim); rect(4, 6, 1, 4, dim)
         rect(10, 7, 4, 2, dim); rect(11, 6, 1, 4, dim)
+    elif app == "drop":
+        rect(4, 3, 2, 10, dim); rect(3, 4, 4, 1, dim); rect(2, 5, 6, 1, dim)
+        rect(10, 3, 2, 10, fg); rect(9, 11, 4, 1, fg); rect(8, 10, 6, 1, fg)
 
     return img
 
@@ -410,6 +427,11 @@ def render_module(app: str, size: int, fg_main=FG_MAIN) -> Image.Image:
         cap_line([(19.5, 26.5), (25, 32), (19.5, 37.5)], FG_DIM, 4)
         cap_line([(50, 32), (40, 32)], FG_DIM, 4)
         cap_line([(44.5, 26.5), (39, 32), (44.5, 37.5)], FG_DIM, 4)
+    elif app == "drop":
+        cap_line([(23, 45), (23, 19)], FG_DIM, 4.2)
+        cap_line([(16.5, 25.5), (23, 19), (29.5, 25.5)], FG_DIM, 4.2)
+        cap_line([(41, 19), (41, 45)], FG_MAIN, 4.2)
+        cap_line([(34.5, 38.5), (41, 45), (47.5, 38.5)], FG_MAIN, 4.2)
 
     return img.resize((size, size), Image.Resampling.LANCZOS)
 
@@ -460,7 +482,7 @@ def build_og_image(web_dir: Path) -> None:
     d.text((84, 340), "Native Windows 11 utilities in Rust. One exe, one tray icon, zero bloat.", font=f_sub, fill=(138, 138, 138, 255))
 
     # Module row at bottom
-    modules = [".bar", ".mix", ".track", ".led", ".vpn", ".cap", ".press"]
+    modules = [".bar", ".mix", ".track", ".led", ".vpn", ".cap", ".press", ".drop"]
     x = 84
     for m in modules:
         bbox = d.textbbox((0, 0), m, font=f_meta)
@@ -561,7 +583,7 @@ def main() -> None:
     render_module("mono", 180).save(web_dir / "apple-touch-icon.png")
     build_og_image(web_dir)
     build_contact_sheet()
-    print(f"All 8 master SVGs, 16px tray SVGs, ICOs, RGBAs, and web assets generated in {DIST_DIR}")
+    print(f"All {len(APPS)} master SVGs, 16px tray SVGs, ICOs, RGBAs, and web assets generated in {DIST_DIR}")
 
 
 if __name__ == "__main__":
