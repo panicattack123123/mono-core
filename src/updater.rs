@@ -932,7 +932,7 @@ pub fn normalize_sha256_hex(raw: &str) -> Option<String> {
 
 /// Parses semver tags including optional letter suffix (e.g. `v0.4.0c` -> `(0, 4, 0, "c")`).
 pub fn parse_semver(s: &str) -> (u32, u32, u32, String) {
-    let clean = s.trim().trim_start_matches(['v', 'V']);
+    let clean = version_without_build(s).trim_start_matches(['v', 'V']);
     let main = clean.split('-').next().unwrap_or(clean);
     let parts: Vec<&str> = main.split('.').collect();
 
@@ -951,7 +951,41 @@ pub fn parse_semver(s: &str) -> (u32, u32, u32, String) {
 
 pub fn compare_semver(a: &str, b: &str) -> Ordering {
     parse_semver(a).cmp(&parse_semver(b))
+        .then_with(|| compare_prerelease(prerelease_part(a), prerelease_part(b)))
 }
+
+fn compare_prerelease(a: Option<&str>, b: Option<&str>) -> Ordering {
+    match (a, b) {
+        (None, None) => Ordering::Equal,
+        (None, Some(_)) => Ordering::Greater,
+        (Some(_), None) => Ordering::Less,
+        (Some(a), Some(b)) => {
+            for (a, b) in a.split('.').zip(b.split('.')) {
+                let numeric = |s: &str| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit());
+                let ord = match (numeric(a), numeric(b)) {
+                    (true, true) => {
+                        let a = a.trim_start_matches('0');
+                        let b = b.trim_start_matches('0');
+                        a.len().cmp(&b.len()).then_with(|| a.cmp(b))
+                    }
+                    (true, false) => Ordering::Less,
+                    (false, true) => Ordering::Greater,
+                    (false, false) => a.cmp(b),
+                };
+                if ord != Ordering::Equal { return ord; }
+            }
+            a.split('.').count().cmp(&b.split('.').count())
+        }
+    }
+}
+
+fn version_without_build(tag: &str) -> &str {
+    tag.trim().split('+').next().unwrap_or("")
+}
+fn prerelease_part(tag: &str) -> Option<&str> {
+    version_without_build(tag).split_once('-').map(|(_, suffix)| suffix)
+}
+
 
 fn verify_download_url(url: &str, allow_local_mock: bool) -> Result<(), UpdateError> {
     let u = url.trim();
@@ -1807,6 +1841,12 @@ mod tests {
         assert_eq!(compare_semver("v0.4.1", "0.4.0c"), Ordering::Greater);
         assert_eq!(compare_semver("v1.0.0", "1.0.0"), Ordering::Equal);
         assert_eq!(compare_semver("v0.1.2", "0.1.3"), Ordering::Less);
+        assert_eq!(compare_semver("1.0.0", "1.0.0-rc.1"), Ordering::Greater);
+        assert_eq!(compare_semver("1.0.0-rc.10", "1.0.0-rc.2"), Ordering::Greater);
+        assert_eq!(compare_semver("1.0.0-alpha.1", "1.0.0-alpha"), Ordering::Greater);
+        assert_eq!(compare_semver("1.0.0-alpha.1", "1.0.0-alpha.beta"), Ordering::Less);
+        assert_eq!(compare_semver("1.0.0+build.2", "1.0.0+build.1"), Ordering::Equal);
+        assert_eq!(compare_semver("0.4.0c", "0.4.0b"), Ordering::Greater);
     }
 
     #[test]
